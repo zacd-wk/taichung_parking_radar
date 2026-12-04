@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+TC:wght@400;700&display=swap');
+
+    html,
+    body,
+    #map {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: 'Noto Sans TC', sans-serif;
+    }
+
+    .marker-wrap {
+      width: 30px;
+      height: 40px;
+      position: relative;
+      overflow: visible;
+    }
+
+    .pin-anim-box {
+      width: 30px;
+      height: 40px;
+      position: relative;
+      will-change: transform;
+    }
+
+    .pin-shape {
+      width: 28px;
+      height: 28px;
+      border-radius: 50% 50% 50% 0;
+      background: #10B981;
+      position: absolute;
+      transform: rotate(-45deg);
+      left: 1px;
+      top: 2px;
+      border: 2px solid #FFFFFF;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .pin-inner {
+      transform: rotate(45deg);
+      color: #FFFFFF;
+      font-size: 11px;
+      font-weight: 700;
+      font-family: 'JetBrains Mono', sans-serif;
+      line-height: 1;
+    }
+
+    /* 沒車位（暗灰色）狀態 */
+    .marker-wrap.is-occupied .pin-shape {
+      background: #4B5563 !important;
+      border-color: #9CA3AF !important;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35) !important;
+    }
+
+    .marker-wrap.is-occupied .pin-inner {
+      color: #D1D5DB !important;
+    }
+
+    /* 點擊卡片定位時的金色發光 + 跳動 3 次 */
+    .marker-wrap.is-gold .pin-shape {
+      background: #F59E0B !important;
+      border-color: #FEF08A !important;
+      box-shadow: 0 0 18px #F59E0B, 0 0 32px #FBBF24 !important;
+    }
+
+    .marker-wrap.is-gold .pin-inner {
+      color: #111827 !important;
+    }
+
+    .marker-wrap.is-gold .pin-anim-box {
+      animation: bounceThreeTimes 0.55s ease-in-out 3;
+    }
+
+    @keyframes bounceThreeTimes {
+
+      0%,
+      100% {
+        transform: translateY(0px);
+      }
+
+      50% {
+        transform: translateY(-16px);
+      }
+    }
+
+    .user-pin {
+      width: 30px;
+      height: 30px;
+      border-radius: 50% 50% 50% 0;
+      background: #EF4444;
+      position: absolute;
+      transform: rotate(-45deg);
+      left: 50%;
+      top: 50%;
+      margin: -15px 0 0 -15px;
+      border: 2px solid #FFFFFF;
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.5);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .user-pin-inner {
+      transform: rotate(45deg);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .coord-badge {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      z-index: 1000;
+      background: rgba(15, 23, 42, 0.88);
+      color: #F8FAFC;
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      pointer-events: none;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+    }
+  </style>
+</head>
+
+<body>
+  <div id="map"></div>
+  <div id="coordBadge" class="coord-badge">基準：--</div>
+
+  <script>
+    function sendMessageToStreamlitClient(type, data) {
+      const outData = Object.assign({
+        isStreamlitMessage: true,
+        type: type
+      }, data);
+      window.parent.postMessage(outData, "*");
+    }
+
+    const Streamlit = {
+      setComponentReady: function () {
+        sendMessageToStreamlitClient("streamlit:componentReady", { apiVersion: 1 });
+      },
+      setFrameHeight: function (height) {
+        sendMessageToStreamlitClient("streamlit:setFrameHeight", { height: height });
+      },
+      setComponentValue: function (value) {
+        sendMessageToStreamlitClient("streamlit:setComponentValue", { value: value });
+      }
+    };
+
+    // ==========================================
+    // 父視窗橋接：卡片點擊 + 主題同步
+    // 每個 iframe 載入時先清掉舊的監聽器，再裝自己的，避免舊版/舊 iframe 殘留
+    // ==========================================
+    function escapeHtml(str) {
+      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    let bridgeCleanup = null;
+    function installParentBridges() {
+      if (bridgeCleanup) return;
+      try {
+        const parentWin = window.parent;
+        const parentDoc = parentWin.document;
+        if (!parentDoc) return;
+
+        if (typeof parentWin.__radarCleanup === 'function') {
+          try { parentWin.__radarCleanup(); } catch (err) { }
+        }
+
+        const syncThemeMode = function () {
+          const bodyBg = parentWin.getComputedStyle(parentDoc.body).backgroundColor;
+          const rgb = bodyBg.match(/\d+/g);
+          let isLight = false;
+          if (rgb && rgb.length >= 3) {
+            const brightness = (parseInt(rgb[0]) * 299 + parseInt(rgb[1]) * 587 + parseInt(rgb[2]) * 114) / 1000;
+            isLight = brightness > 128;
+          }
+          parentDoc.documentElement.setAttribute('data-radar-mode', isLight ? 'light' : 'dark');
+        };
+        syncThemeMode();
+        let rafPending = false;
+        const scheduleSync = function () {
+          if (rafPending) return;
+          rafPending = true;
+          parentWin.requestAnimationFrame(function () {
+            rafPending = false;
+            syncThemeMode();
+          });
+        };
+        const observer = new MutationObserver(scheduleSync);
+        observer.observe(parentDoc.head, { childList: true });
+        observer.observe(parentDoc.documentElement, { attributes: true });
+        observer.observe(parentDoc.body, { attributes: true, attributeFilter: ['style', 'class'] });
+        const themeTimer = parentWin.setInterval(syncThemeMode, 200);
+
+        const handleParentClick = function (e) {
+          if (e.target.closest('a') || e.target.closest('button')) return;
+          const wrap = e.target.closest('[class*="st-key-card_"]') || e.target.closest('.spot-item');
+          const card = wrap && (wrap.matches('.spot-item') ? wrap : wrap.querySelector('.spot-item'));
+          if (card && card.dataset && card.dataset.rankId) {
+            highlightAndBounceSpot(card.dataset.rankId);
+          }
+        };
+        parentDoc.addEventListener('click', handleParentClick, true);
+
+        bridgeCleanup = function () {
+          observer.disconnect();
+          parentWin.clearInterval(themeTimer);
+          parentDoc.removeEventListener('click', handleParentClick, true);
+          if (parentWin.__radarCleanup === bridgeCleanup) parentWin.__radarCleanup = null;
+          bridgeCleanup = null;
+        };
+        parentWin.__radarCleanup = bridgeCleanup;
+        window.addEventListener('pagehide', function () { if (bridgeCleanup) bridgeCleanup(); });
+      } catch (err) { }
+    }
+
+    let map = null;
+    let userMarker = null;
+    let radiusCircle = null;
+    let spotsLayer = null;
+    let markersByRank = {};
+    let activeBounceTimer = null;
+    let activeGoldRank = null;
+    let pendingHighlight = null;
+
+    let currentBaseLat = 24.1725;
+    let currentBaseLng = 120.6065;
+    let pendingLat = 24.1725;
+    let pendingLng = 120.6065;
+    let currentMode = "CURRENT";
+    let lastTriggerToken = 0;
+    let lastViewSignature = "";
+
+    const coordBadge = document.getElementById("coordBadge");
+
+    function updateBadgeText(lat, lng, isPending) {
+      if (isPending) {
+        coordBadge.textContent = "待刷新座標：" + lat.toFixed(5) + ", " + lng.toFixed(5);
+      } else {
+        coordBadge.textContent = "基準：" + lat.toFixed(5) + ", " + lng.toFixed(5);
+      }
+    }
+
+    function createUserIcon() {
+      return L.divIcon({
+        className: "",
+        html: '<div class="user-pin"><span class="user-pin-inner">⌖</span></div>',
+        iconSize: [30, 30],
+        iconAnchor: [15, 30],
+        popupAnchor: [0, -30]
+      });
+    }
+
+    function createSpotIcon(rankNum, isGold, isOccupied) {
+      let cls = "marker-wrap";
+      if (isOccupied) cls += " is-occupied";
+      if (isGold) cls += " is-gold";
+      return L.divIcon({
+        className: "",
+        html:
+          '<div class="' + cls + '">' +
+          '<div class="pin-anim-box">' +
+          '<div class="pin-shape"><span class="pin-inner">' + rankNum + '</span></div>' +
+          '</div>' +
+          '</div>',
+        iconSize: [30, 40],
+        iconAnchor: [15, 40],
+        popupAnchor: [0, -38]
+      });
+    }
+
+    function setSpotIcon(item, isGold) {
+      item.marker.setIcon(createSpotIcon(item.rankNum, isGold, item.isOccupied));
+      item.marker.setZIndexOffset(isGold ? 3000 : (item.isOccupied ? -100 : 0));
+    }
+
+    function clearGoldState(rankKey) {
+      const item = markersByRank[rankKey];
+      if (item) setSpotIcon(item, false);
+    }
+
+    // 每次都從 markersByRank 重新取最新標記，不沿用閉包裡可能已被移除的舊物件
+    function highlightAndBounceSpot(rankId) {
+      const key = String(rankId);
+      const item = markersByRank[key];
+      if (!map || !item) {
+        pendingHighlight = { key: key, ts: Date.now() };
+        return;
+      }
+      pendingHighlight = null;
+
+      if (activeBounceTimer) {
+        clearTimeout(activeBounceTimer);
+        activeBounceTimer = null;
+      }
+      if (activeGoldRank && activeGoldRank !== key) {
+        clearGoldState(activeGoldRank);
+      }
+      activeGoldRank = key;
+
+      // setIcon 會產生全新 DOM，CSS 動畫自然從頭播放（連點同一張卡片也會重跳）
+      setSpotIcon(item, true);
+
+      map.flyTo(item.marker.getLatLng(), Math.max(map.getZoom(), 17), { animate: true, duration: 0.55 });
+      item.marker.openPopup();
+
+      map.once("moveend", function () {
+        const cur = markersByRank[key];
+        if (activeGoldRank === key && cur) {
+          cur.marker.setZIndexOffset(3000);
+          cur.marker.openPopup();
+        }
+      });
+
+      // 0.55s * 3 = 1650ms 後還原
+      activeBounceTimer = setTimeout(function () {
+        clearGoldState(key);
+        if (activeGoldRank === key) activeGoldRank = null;
+        activeBounceTimer = null;
+      }, 1700);
+    }
+
+    function ensureMapInitialized(lat, lng) {
+      if (map) return;
+
+      map = L.map("map", { zoomControl: true }).setView([lat, lng], 16);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "&copy; OpenStreetMap"
+      }).addTo(map);
+
+      spotsLayer = L.layerGroup().addTo(map);
+
+      radiusCircle = L.circle([lat, lng], {
+        radius: 500,
+        color: "#0055FF",
+        weight: 3,
+        dashArray: "8, 6",
+        fill: true,
+        fillColor: "#00A3FF",
+        fillOpacity: 0.14
+      }).addTo(map);
+
+      userMarker = L.marker([lat, lng], {
+        icon: createUserIcon(),
+        draggable: false,
+        zIndexOffset: 1000
+      }).addTo(map);
+
+      userMarker.on("drag", function (e) {
+        const pos = e.target.getLatLng();
+        pendingLat = pos.lat;
+        pendingLng = pos.lng;
+        updateBadgeText(pendingLat, pendingLng, true);
+      });
+
+      userMarker.on("dragend", function (e) {
+        const pos = e.target.getLatLng();
+        pendingLat = pos.lat;
+        pendingLng = pos.lng;
+        updateBadgeText(pendingLat, pendingLng, true);
+      });
+
+      map.on("click", function (e) {
+        if (currentMode !== "MANUAL") return;
+        pendingLat = e.latlng.lat;
+        pendingLng = e.latlng.lng;
+        userMarker.setLatLng([pendingLat, pendingLng]);
+        updateBadgeText(pendingLat, pendingLng, true);
+      });
+    }
+
+    function renderMapState(args) {
+      installParentBridges();
+
+      const baseLat = args.base_lat;
+      const baseLng = args.base_lng;
+      const radius = args.radius;
+      const mode = args.pos_mode;
+      const circleColor = args.circle_color;
+      const circleFill = args.circle_fill;
+      const triggerToken = args.trigger_token || 0;
+      const spots = JSON.parse(args.spots_json || "[]");
+
+      ensureMapInitialized(baseLat, baseLng);
+
+      if (triggerToken > lastTriggerToken) {
+        lastTriggerToken = triggerToken;
+        if (mode === "MANUAL") {
+          Streamlit.setComponentValue({
+            action: "MANUAL_REFRESH",
+            lat: pendingLat,
+            lng: pendingLng,
+            token: triggerToken
+          });
+        } else {
+          Streamlit.setComponentValue({
+            action: "STANDARD_REFRESH",
+            token: triggerToken
+          });
+        }
+      }
+
+      const modeChanged = (currentMode !== mode);
+      currentMode = mode;
+
+      if (userMarker.dragging) {
+        if (mode === "MANUAL") {
+          userMarker.dragging.enable();
+        } else {
+          userMarker.dragging.disable();
+        }
+      }
+
+      const baseChanged = (Math.abs(currentBaseLat - baseLat) > 1e-7 || Math.abs(currentBaseLng - baseLng) > 1e-7);
+      if (baseChanged || modeChanged) {
+        currentBaseLat = baseLat;
+        currentBaseLng = baseLng;
+        pendingLat = baseLat;
+        pendingLng = baseLng;
+        userMarker.setLatLng([baseLat, baseLng]);
+        updateBadgeText(baseLat, baseLng, false);
+      }
+
+      userMarker.bindPopup(
+        "<div style='font-family: sans-serif;'><b>當前基準座標</b><br>" +
+        baseLat.toFixed(5) + ", " + baseLng.toFixed(5) + "</div>"
+      );
+
+      radiusCircle.setLatLng([baseLat, baseLng]);
+      radiusCircle.setRadius(radius);
+      radiusCircle.setStyle({
+        color: circleColor,
+        fillColor: circleFill
+      });
+
+      const viewSig = baseLat.toFixed(6) + "," + baseLng.toFixed(6) + "," + radius;
+      if (viewSig !== lastViewSignature) {
+        lastViewSignature = viewSig;
+        map.setView([baseLat, baseLng], map.getZoom(), { animate: true });
+      }
+
+      // 差異更新：不再 clearLayers，只新增 / 更新 / 移除有變動的標記，進行中的跳動不會被打斷
+      const seen = {};
+      spots.forEach(function (s) {
+        const rankKey = String(s.rank);
+        seen[rankKey] = true;
+        const isOccupied = Boolean(s.is_occupied);
+        const navUrl = "https://www.google.com/maps/dir/?api=1&destination=" + s.lat + "," + s.lng;
+        const statusBadge = isOccupied
+          ? '<span style="background:#4B5563; color:#F9FAFB; font-size:11px; padding:1px 6px; border-radius:4px; margin-left:6px;">已標記沒車位</span>'
+          : '';
+        const titleColor = isOccupied ? '#4B5563' : '#059669';
+
+        const popupHtml =
+          '<div style="font-family: JetBrains Mono, Noto Sans TC, sans-serif; min-width: 195px; line-height: 1.45;">' +
+          '<div style="color:' + titleColor + '; font-weight:700; font-size:13.5px;">' + s.title_line + statusBadge + '</div>' +
+          '<div style="color:#374151; font-size:12.5px; margin-top:2px;">' + s.road_line + '</div>' +
+          (s.fare ? '<div style="color:#6B7280; font-size:12px; margin-top:4px;">💰 ' + escapeHtml(s.fare) + '</div>' : '') +
+          '<div style="margin-top:8px;">' +
+          '<a href="' + navUrl + '" target="_blank" rel="noopener noreferrer" style="background:#10B981; color:#FFFFFF; padding:5px 11px; text-decoration:none; border-radius:5px; display:inline-block; font-weight:bold; font-size:12px;">🧭 Google 地圖導航</a>' +
+          '</div>' +
+          '</div>';
+
+        const existing = markersByRank[rankKey];
+        if (existing && existing.lat === s.lat && existing.lng === s.lng) {
+          existing.marker.setPopupContent(popupHtml);
+          existing.marker.setTooltipContent(s.title_line);
+          if (existing.isOccupied !== isOccupied) {
+            existing.isOccupied = isOccupied;
+            setSpotIcon(existing, activeGoldRank === rankKey);
+          }
+          return;
+        }
+
+        if (existing) {
+          spotsLayer.removeLayer(existing.marker);
+          if (activeGoldRank === rankKey) activeGoldRank = null;
+        }
+
+        const marker = L.marker([s.lat, s.lng], {
+          icon: createSpotIcon(s.rank, false, isOccupied),
+          zIndexOffset: isOccupied ? -100 : 0
+        });
+        marker.bindPopup(popupHtml, { maxWidth: 270 });
+        marker.bindTooltip(s.title_line);
+        marker.addTo(spotsLayer);
+
+        markersByRank[rankKey] = {
+          marker: marker,
+          rankNum: s.rank,
+          lat: s.lat,
+          lng: s.lng,
+          isOccupied: isOccupied
+        };
+      });
+
+      Object.keys(markersByRank).forEach(function (k) {
+        if (!seen[k]) {
+          spotsLayer.removeLayer(markersByRank[k].marker);
+          delete markersByRank[k];
+          if (activeGoldRank === k) activeGoldRank = null;
+        }
+      });
+
+      // 渲染完成後補跑「地圖尚未就緒時」收到的點擊（3 秒內有效）
+      if (pendingHighlight && Date.now() - pendingHighlight.ts < 3000 && markersByRank[pendingHighlight.key]) {
+        highlightAndBounceSpot(pendingHighlight.key);
+      } else {
+        pendingHighlight = null;
+      }
+    }
+
+    window.addEventListener("message", function (event) {
+      const data = event.data;
+      if (!data) return;
+
+      if (data.type === "streamlit:render") {
+        renderMapState(data.args);
+        Streamlit.setFrameHeight(505);
+      }
+    });
+
+    Streamlit.setComponentReady();
+    Streamlit.setFrameHeight(505);
+  </script>
+</body>
+
+</html>
