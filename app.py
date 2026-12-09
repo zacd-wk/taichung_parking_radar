@@ -7,7 +7,7 @@ import streamlit.components.v1 as components
 import requests
 import pandas as pd
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from streamlit_js_eval import get_geolocation
 from streamlit_autorefresh import st_autorefresh
 
@@ -52,6 +52,16 @@ if "occupied_spots" not in st.session_state:
     st.session_state.occupied_spots = set()
 if "last_data_batch_id" not in st.session_state:
     st.session_state.last_data_batch_id = None
+if "force_sync_token" not in st.session_state:
+    st.session_state.force_sync_token = 0
+if "last_handled_parking_token" not in st.session_state:
+    st.session_state.last_handled_parking_token = 0
+if "parking_data_ts" not in st.session_state:
+    st.session_state.parking_data_ts = 0
+if "last_parking" not in st.session_state:
+    st.session_state.last_parking = None
+if "parking_error" not in st.session_state:
+    st.session_state.parking_error = ""
 
 # ==========================================
 # 4. 側邊欄控制面板
@@ -108,7 +118,7 @@ with st.sidebar:
 
     st.divider()
     if st.button("⚡ FORCE UPDATE (DATA.GOV)", use_container_width=True):
-        st.session_state.force_sync = True
+        st.session_state.force_sync_token += 1
         st.session_state.occupied_spots = set()
         st.session_state.last_data_batch_id = None
         st.rerun()
@@ -685,15 +695,15 @@ BROWSER_HEADERS = {
     "accept": "application/json",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 }
+TW_TZ = timezone(timedelta(hours=8))
 TDX_RETRY_COOLDOWN = 30 * 60  # TDX 訪客每日僅 20 次：失敗後 30 分鐘內不再即時呼叫
-GOV_RETRY_COOLDOWN = 30  # 市府 API 失敗後 30 秒內不重試，避免每次重跑都卡逾時
 GOV_REQUIRED_COLUMNS = {"Lat", "Lng", "status", "PS_type", "Section_ID", "PS_ID"}
 
 
 @st.cache_resource
 def get_api_state():
     """跨使用者共用的 API 失敗紀錄（用於冷卻計時）。"""
-    return {"tdx_fail_ts": 0.0, "gov_fail_ts": 0.0, "gov_err": ""}
+    return {"tdx_fail_ts": 0.0}
 
 
 def parse_segments(data):
@@ -750,11 +760,22 @@ def get_segment_info():
     return {}, "fail"
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def load_parking_data():
-    res = requests.get(GOV_PARKING_URL, headers=BROWSER_HEADERS, timeout=15)
-    res.raise_for_status()
-    data = res.json()
+def make_empty_parking_df():
+    """尚未收到瀏覽器傳回的市府資料時使用的空表（欄位齊全，後續流程不會缺欄位）"""
+    return pd.DataFrame(
+        {
+            "Lat": pd.Series(dtype="float64"),
+            "Lng": pd.Series(dtype="float64"),
+            "status": pd.Series(dtype="object"),
+            "PS_type": pd.Series(dtype="object"),
+            "Section_ID": pd.Series(dtype="object"),
+            "PS_ID": pd.Series(dtype="object"),
+        }
+    )
+
+
+def build_parking_df(data):
+    """瀏覽器傳回的市府 JSON -> 清理後的 DataFrame（欄位檢查 / 轉數值 / 座標過濾）"""
     if isinstance(data, dict):
         for key in ("data", "result", "records", "items"):
             if isinstance(data.get(key), list):
@@ -762,34 +783,45 @@ def load_parking_data():
                 break
         else:
             raise ValueError(f"API 回傳格式非預期：{str(data)[:100]}")
+    if not isinstance(data, list):
+        raise ValueError("API 回傳格式非預期")
     df = pd.DataFrame(data)
     missing = GOV_REQUIRED_COLUMNS - set(df.columns)
     if df.empty or missing:
         raise ValueError(f"API 資料為空或缺少欄位：{sorted(missing)}")
     df["Lat"] = pd.to_numeric(df["Lat"], errors="coerce")
     df["Lng"] = pd.to_numeric(df["Lng"], errors="coerce")
+    df["status"] = df["status"].astype(str).str.strip()
+    df["PS_type"] = df["PS_type"].astype(str).str.strip()
     df = df[(df["Lat"] > 20) & (df["Lng"] > 118)]
-    now_dt = datetime.now()
-    return df, now_dt.strftime("%H:%M:%S"), now_dt.isoformat()
+    return df.reset_index(drop=True)
 
 
-def get_parking_data():
-    """回傳 (df, fetch_time, batch_id, 是否成功, 錯誤訊息)；失敗時盡量沿用本 session 上次成功的資料"""
-    state = get_api_state()
-    last = st.session_state.get("last_parking")
-    if last is not None and time.time() - state["gov_fail_ts"] < GOV_RETRY_COOLDOWN:
-        return (*last, False, state["gov_err"])
+def handle_parking_event(ev):
+    """處理瀏覽器回傳的 PARKING_DATA / PARKING_ERROR；有新事件回傳 True（需要 rerun 讓確認訊號回傳給前端）"""
     try:
-        result = load_parking_data()
-        st.session_state.last_parking = result
-        state["gov_fail_ts"] = 0.0
-        return (*result, True, "")
-    except Exception as exc:
-        state["gov_fail_ts"] = time.time()
-        state["gov_err"] = f"{type(exc).__name__}: {exc}"[:120]
-        if last is not None:
-            return (*last, False, state["gov_err"])
-        return (None, None, None, False, state["gov_err"])
+        token = int(ev.get("token") or 0)
+    except (TypeError, ValueError):
+        token = 0
+    if token <= st.session_state.last_handled_parking_token:
+        return False
+    st.session_state.last_handled_parking_token = token
+
+    if ev.get("action") == "PARKING_DATA":
+        try:
+            df = build_parking_df(ev.get("data"))
+            fetch_time = str(
+                ev.get("fetch_time") or datetime.now(TW_TZ).strftime("%H:%M:%S")
+            )
+            st.session_state.last_parking = (df, fetch_time, str(token))
+            st.session_state.parking_data_ts = token
+            st.session_state.parking_error = ""
+        except Exception as exc:
+            st.session_state.parking_error = f"{type(exc).__name__}: {exc}"[:120]
+    else:
+        err = str(ev.get("error") or "瀏覽器抓取市府資料失敗")
+        st.session_state.parking_error = err[:120]
+    return True
 
 
 # ==========================================
@@ -854,15 +886,35 @@ def render_radar_dashboard():
                 )
                 return
 
-    if st.session_state.pop("force_sync", False):
-        load_parking_data.clear()
-
-    df, fetch_time, batch_id, gov_ok, gov_err = get_parking_data()
-    if df is None:
-        st.error(f"⚠️ 無法取得市府車位資料，請稍後再試。（{gov_err}）")
-        return
-    if not gov_ok:
-        st.warning("⚠️ 市府車位資料更新失敗，目前顯示的是上次成功取得的資料。")
+    # 市府車位資料由使用者瀏覽器（台灣 IP）抓取後回傳；尚未收到時先渲染地圖，讓前端開始下載
+    parking = st.session_state.last_parking
+    parking_err = st.session_state.parking_error
+    if parking is None:
+        df = make_empty_parking_df()
+        fetch_time = "--:--:--"
+        batch_id = None
+        gov_ok = False
+        gov_icon = "🔴" if parking_err else "⏳"
+        gov_tip = (
+            f"瀏覽器載入失敗，將自動重試：{parking_err}"
+            if parking_err
+            else "正在透過瀏覽器下載市府車位資料"
+        )
+        if parking_err:
+            st.error(f"⚠️ 無法取得市府車位資料，將自動重試。（{parking_err}）")
+        else:
+            st.info("📡 正在透過瀏覽器下載市府最新車位資料...")
+    else:
+        df, fetch_time, batch_id = parking
+        gov_ok = not parking_err
+        gov_icon = "🟢" if gov_ok else "🔴"
+        gov_tip = (
+            "市府車位資料載入成功"
+            if gov_ok
+            else f"載入失敗，顯示上次資料：{parking_err}"
+        )
+        if not gov_ok:
+            st.warning("⚠️ 市府車位資料更新失敗，目前顯示的是上次成功取得的資料。")
 
     # 當 10 分鐘資料快取失效重抓或強制重抓產生新 batch_id 時，自動重置沒車位清單
     if st.session_state.last_data_batch_id != batch_id:
@@ -915,8 +967,6 @@ def render_radar_dashboard():
     mode_brief = mode_brief_map[mode]
 
     # --- 資料來源狀態燈號 ---
-    gov_icon = "🟢" if gov_ok else "🔴"
-    gov_tip = "市府車位資料載入成功" if gov_ok else f"載入失敗，顯示上次資料：{gov_err}"
     tdx_icon = {"ok": "🟢", "backup": "🟡", "fail": "🔴"}[tdx_status]
     tdx_tip = {
         "ok": "TDX 路段資料即時載入成功",
@@ -1048,17 +1098,29 @@ def render_radar_dashboard():
             circle_color=P["circle_color"],
             circle_fill=P["circle_fill"],
             trigger_token=int(st.session_state.refresh_trigger_token),
+            refresh_ack=int(st.session_state.last_handled_token),
+            force_sync_token=int(st.session_state.force_sync_token),
+            parking_ack=int(st.session_state.last_handled_parking_token),
+            parking_data_ts=int(st.session_state.parking_data_ts),
+            gov_url=GOV_PARKING_URL,
             spots_json=json.dumps(spots_payload, ensure_ascii=False),
             key="taichung_native_radar_map",
         )
 
         if isinstance(map_event, dict):
-            ev_token = map_event.get("token", 0)
-            if ev_token > st.session_state.last_handled_token:
-                st.session_state.last_handled_token = ev_token
-                if map_event.get("action") == "MANUAL_REFRESH":
-                    st.session_state.manual_lat = float(map_event["lat"])
-                    st.session_state.manual_lng = float(map_event["lng"])
+            action = map_event.get("action")
+            if action in ("PARKING_DATA", "PARKING_ERROR"):
+                # 車位資料事件：更新 last_parking 後 rerun，渲染完整清單與地圖標記
+                if handle_parking_event(map_event):
+                    st.rerun()
+            elif action in ("MANUAL_REFRESH", "STANDARD_REFRESH"):
+                ev_token = int(map_event.get("token", 0) or 0)
+                if ev_token > st.session_state.last_handled_token:
+                    st.session_state.last_handled_token = ev_token
+                    if action == "MANUAL_REFRESH":
+                        st.session_state.manual_lat = float(map_event["lat"])
+                        st.session_state.manual_lng = float(map_event["lng"])
+                    # rerun 讓「已收到」確認訊號傳回前端，前端才會送出下一則訊息
                     st.rerun()
 
     with col_list:

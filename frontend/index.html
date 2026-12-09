@@ -250,6 +250,117 @@
     let lastTriggerToken = 0;
     let lastViewSignature = "";
 
+    // ==========================================
+    // 市府車位資料：由瀏覽器（使用者端 IP）直接抓取
+    // ==========================================
+    const DEFAULT_GOV_URL = "https://newdatacenter.taichung.gov.tw/api/v1/no-auth/resource.download?rid=1744bc00-cd16-48f3-9632-309f364662bb";
+    const PARKING_CACHE_MS = 600000;      // 10 分鐘內不重複抓取（只存在記憶體）
+    const PARKING_RETRY_MS = 30000;       // 抓取失敗後 30 秒再試
+    const PARKING_TIMEOUT_MS = 20000;
+    let govUrl = DEFAULT_GOV_URL;
+    let parkingFetchedAt = 0;
+    let parkingFetching = false;
+    let nextRetryAt = 0;
+    let retryTimer = null;
+    let forceInit = false;
+    let lastForceToken = 0;
+    let pendingRefresh = null;            // 尚未被 Python 確認的「手動刷新」訊息
+    let parkingMsg = null;                // 尚未被 Python 確認的「車位資料 / 錯誤」訊息
+    let inFlightKey = "";
+
+    // 元件只有一個回傳值：訊息逐則送出，收到 Python 的確認（ack）後才送下一則
+    function flushOutbox() {
+      const next = pendingRefresh || parkingMsg;
+      if (!next) return;
+      const key = next.action + ":" + next.token;
+      if (key === inFlightKey) return;
+      inFlightKey = key;
+      Streamlit.setComponentValue(next);
+    }
+
+    function twTimeString() {
+      try {
+        return new Intl.DateTimeFormat("en-GB", {
+          timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+        }).format(new Date());
+      } catch (err) {
+        return new Date().toTimeString().slice(0, 8);
+      }
+    }
+
+    // 只保留 Python 會用到的 6 個欄位，縮小回傳給雲端的資料量
+    function slimRecords(raw) {
+      let arr = raw;
+      if (!Array.isArray(arr) && arr && typeof arr === "object") {
+        const keys = ["data", "result", "records", "items"];
+        for (let i = 0; i < keys.length; i++) {
+          if (Array.isArray(arr[keys[i]])) { arr = arr[keys[i]]; break; }
+        }
+      }
+      if (!Array.isArray(arr)) throw new Error("API 回傳格式非預期");
+      const out = [];
+      for (let i = 0; i < arr.length; i++) {
+        const r = arr[i];
+        if (!r || typeof r !== "object") continue;
+        out.push({
+          Lat: r.Lat, Lng: r.Lng, status: r.status,
+          PS_type: r.PS_type, Section_ID: r.Section_ID, PS_ID: r.PS_ID
+        });
+      }
+      return out;
+    }
+
+    function scheduleRetry() {
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = setTimeout(function () {
+        retryTimer = null;
+        maybeFetchParking(false);
+      }, PARKING_RETRY_MS + 200);
+    }
+
+    async function fetchParking() {
+      parkingFetching = true;
+      const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(function () { ctrl.abort(); }, PARKING_TIMEOUT_MS) : null;
+      try {
+        const res = await fetch(govUrl, ctrl ? { signal: ctrl.signal } : undefined);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const raw = await res.json();
+        const slim = slimRecords(raw);
+        parkingFetchedAt = Date.now();
+        parkingMsg = {
+          action: "PARKING_DATA",
+          data: slim,
+          fetch_time: twTimeString(),
+          token: Date.now()
+        };
+      } catch (err) {
+        nextRetryAt = Date.now() + PARKING_RETRY_MS;
+        parkingMsg = {
+          action: "PARKING_ERROR",
+          error: (err && err.name === "AbortError") ? "逾時（瀏覽器抓取超過 20 秒）" : String(err && err.message ? err.message : err),
+          token: Date.now()
+        };
+        scheduleRetry();
+      } finally {
+        if (timer) clearTimeout(timer);
+        parkingFetching = false;
+        flushOutbox();
+      }
+    }
+
+    // force=true：強制更新；否則 10 分鐘內不重抓
+    function maybeFetchParking(force) {
+      if (parkingFetching) return;
+      const now = Date.now();
+      if (!force) {
+        const fresh = parkingFetchedAt > 0 && (now - parkingFetchedAt) < PARKING_CACHE_MS;
+        if (fresh) return;
+        if (now < nextRetryAt) return;
+      }
+      fetchParking();
+    }
+
     const coordBadge = document.getElementById("coordBadge");
 
     function updateBadgeText(lat, lng, isPending) {
@@ -399,26 +510,40 @@
       const circleColor = args.circle_color;
       const circleFill = args.circle_fill;
       const triggerToken = args.trigger_token || 0;
+      const refreshAck = args.refresh_ack || 0;
+      const parkingAck = args.parking_ack || 0;
+      const parkingDataTs = args.parking_data_ts || 0;
+      const forceToken = args.force_sync_token || 0;
+      if (args.gov_url) govUrl = args.gov_url;
       const spots = JSON.parse(args.spots_json || "[]");
 
       ensureMapInitialized(baseLat, baseLng);
 
+      // Python 已確認收到的訊息 → 從待送清單移除
+      if (pendingRefresh && refreshAck >= pendingRefresh.token) pendingRefresh = null;
+      if (parkingMsg && parkingAck >= parkingMsg.token) parkingMsg = null;
+      // iframe 重新載入時，沿用 Python 端已持有資料的時間，避免重複下載
+      if (parkingDataTs > parkingFetchedAt) parkingFetchedAt = parkingDataTs;
+
       if (triggerToken > lastTriggerToken) {
         lastTriggerToken = triggerToken;
-        if (mode === "MANUAL") {
-          Streamlit.setComponentValue({
-            action: "MANUAL_REFRESH",
-            lat: pendingLat,
-            lng: pendingLng,
-            token: triggerToken
-          });
-        } else {
-          Streamlit.setComponentValue({
-            action: "STANDARD_REFRESH",
-            token: triggerToken
-          });
+        if (triggerToken > refreshAck) {
+          pendingRefresh = (mode === "MANUAL")
+            ? { action: "MANUAL_REFRESH", lat: pendingLat, lng: pendingLng, token: triggerToken }
+            : { action: "STANDARD_REFRESH", token: triggerToken };
         }
       }
+
+      // 強制更新訊號（側邊欄 FORCE UPDATE）
+      if (!forceInit) {
+        forceInit = true;
+        lastForceToken = forceToken;
+      } else if (forceToken > lastForceToken) {
+        lastForceToken = forceToken;
+        maybeFetchParking(true);
+      }
+      maybeFetchParking(false);
+      flushOutbox();
 
       const modeChanged = (currentMode !== mode);
       currentMode = mode;
